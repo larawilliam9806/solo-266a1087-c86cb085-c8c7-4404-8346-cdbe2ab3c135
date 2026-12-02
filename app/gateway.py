@@ -26,6 +26,12 @@ from dataclasses import dataclass
 from typing import Callable, Protocol
 
 from .clock import IssuingClock
+from .forensics import (
+    ForensicArchive,
+    ForensicRangeUnavailable,
+    available_range_from_log,
+    round_to_dict,
+)
 from .ntp import ProbeResult, probe
 
 PRIMARY = "primary"
@@ -65,6 +71,11 @@ class RoundRecord:
     chosen: str | None
     calibration: float | None  # correction applied to the gateway timeline
     reason: str
+    # Continuous round number assigned in accepted (lock-serialized) order.
+    seq: int = 0
+    # Server wall-clock (``time.time``) when the round started; gives the
+    # operator a real-time anchor for an alarm investigation.
+    started_wall: float | None = None
 
 
 @dataclass
@@ -74,9 +85,15 @@ class IssuedStamp:
     synchronized: bool
     slew: bool
     residual: float
+    # Continuous, gapless issuance number (one per dispatch in process order).
+    seq: int
+    # Server wall-clock instant at which the issuance was accepted.
+    accepted_at: float
 
     def as_dict(self) -> dict:
         return {
+            "seq": self.seq,
+            "accepted_at": self.accepted_at,
             "timestamp": self.timestamp,
             "source": self.source,
             "synchronized": self.synchronized,
@@ -114,10 +131,23 @@ class GatewayClock:
 
         self.active_source = NOT_SYNCED
         self.last_round: RoundRecord | None = None
+        # The most recent round that actually calibrated the clock (a source
+        # answered within the deadline and a correction was applied).  During
+        # a dual-source timeout this stays pointing at the last good round.
+        self._last_calibration_round: RoundRecord | None = None
         self.history: list[dict] = []
         self._history_limit = int(history_limit)
         self._issued_log: list[dict] = []
         self._issued_log_limit = int(issued_log_limit)
+
+        # Continuous numbering for the two record streams.  Round numbers and
+        # issuance numbers are independent sequences, both gapless for the
+        # lifetime of the process.
+        self._next_round_seq = 1
+        self._next_issue_seq = 1
+
+        # Reference-driven forensic retention (full round details + links).
+        self._archive = ForensicArchive()
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -196,6 +226,7 @@ class GatewayClock:
         """Execute one probe round, calibrate, and record what happened."""
 
         started = self._clock()
+        started_wall = self._time()
         primary, secondary = self._probe_pair(started)
 
         if primary.ok:
@@ -235,19 +266,41 @@ class GatewayClock:
 
             record = RoundRecord(
                 started_mono=started,
+                started_wall=started_wall,
                 primary=primary,
                 secondary=secondary,
                 chosen=chosen,
                 calibration=calibration,
                 reason=reason,
             )
+            # Sequence numbers are assigned in the lock-serialized acceptance
+            # order so concurrent forced/background rounds never duplicate one.
+            record.seq = self._next_round_seq
+            self._next_round_seq += 1
+
             self.last_round = record
+            self._archive.remember_round(record)
+            if chosen is not None:
+                self._last_calibration_round = record
             self._append_history(record)
+            self._gc_round_archive_locked()
             return record
+
+    def _gc_round_archive_locked(self) -> None:
+        """Reclaim archived probe details no longer referenced.
+
+        Must be called with ``self._lock`` held (all callers are).
+        """
+
+        history_seqs = {int(entry["seq"]) for entry in self.history}
+        current_seq = self.last_round.seq if self.last_round is not None else None
+        self._archive.gc_rounds(history_seqs, current_seq)
 
     def _append_history(self, record: RoundRecord) -> None:
         entry = {
+            "seq": record.seq,
             "at": record.started_mono,
+            "started_at": record.started_wall,
             "chosen": record.chosen,
             "reason": record.reason,
             "calibration": record.calibration,
@@ -276,8 +329,11 @@ class GatewayClock:
 
         with self._lock:
             mono = self._clock()
+            accepted_at = self._time()
             if not self._issuer.calibrated:
                 raise NotCalibrated("gateway clock is not calibrated yet")
+            seq = self._next_issue_seq
+            self._next_issue_seq += 1
             value = self._issuer.issue(mono)
             stamp = IssuedStamp(
                 timestamp=value,
@@ -285,10 +341,28 @@ class GatewayClock:
                 synchronized=self.active_source != NOT_SYNCED,
                 slew=self._issuer.is_slewing(mono),
                 residual=self._issuer.residual(mono),
+                seq=seq,
+                accepted_at=accepted_at,
             )
             self._issued_log.append(stamp.as_dict())
             if len(self._issued_log) > self._issued_log_limit:
                 del self._issued_log[: len(self._issued_log) - self._issued_log_limit]
+
+            # Link this issuance to the round currently in effect (the latest
+            # completed round, whose outcome set active_source) and to the
+            # round of the last successful calibration.  Both full records are
+            # retained by the archive even after the rolling probe list drops
+            # them.
+            effective_seq = self.last_round.seq if self.last_round is not None else None
+            calibration_seq = (
+                self._last_calibration_round.seq
+                if self._last_calibration_round is not None
+                else None
+            )
+            self._archive.add_issue_link(seq, effective_seq, calibration_seq)
+            retained_seqs = {int(entry["seq"]) for entry in self._issued_log}
+            self._archive.prune_issue_links(retained_seqs)
+            self._gc_round_archive_locked()
             return stamp
 
     # ----- status -----------------------------------------------------
@@ -323,7 +397,9 @@ class GatewayClock:
             if self.last_round is not None:
                 record = self.last_round
                 status["last_round"] = {
+                    "seq": record.seq,
                     "at": record.started_mono,
+                    "started_at": record.started_wall,
                     "chosen": record.chosen,
                     "reason": record.reason,
                     "calibration": record.calibration,
@@ -339,3 +415,138 @@ class GatewayClock:
     def issued(self, limit: int = 100) -> list[dict]:
         with self._lock:
             return self._issued_log[-limit:]
+
+    # ----- forensic evidence ------------------------------------------
+    def issued_range(self) -> dict:
+        """Current continuous-number horizon of the rolling issuance table."""
+
+        with self._lock:
+            return available_range_from_log(
+                self._issued_log, self._issued_log_limit
+            )
+
+    def rounds_range(self) -> dict:
+        """Current continuous-number horizon of the rolling probe list."""
+
+        with self._lock:
+            if not self.history:
+                return {
+                    "first_seq": None,
+                    "last_seq": None,
+                    "retained": 0,
+                    "capacity": self._history_limit,
+                }
+            return {
+                "first_seq": int(self.history[0]["seq"]),
+                "last_seq": int(self.history[-1]["seq"]),
+                "retained": len(self.history),
+                "capacity": self._history_limit,
+            }
+
+    def forensics_package(self, from_seq: int, to_seq: int) -> dict:
+        """Build the JSON forensic package for an inclusive issuance range.
+
+        The whole range must still be present in the rolling issuance log;
+        otherwise :class:`ForensicRangeUnavailable` carries the currently
+        available horizon.  The snapshot (including all round details) is
+        assembled under the gateway lock at acceptance time and contains only
+        plain JSON types, so later rolling cannot alter the returned file.
+        """
+
+        from_seq = int(from_seq)
+        to_seq = int(to_seq)
+        with self._lock:
+            available = available_range_from_log(
+                self._issued_log, self._issued_log_limit
+            )
+            first = available["first_seq"]
+            last = available["last_seq"]
+
+            if from_seq < 1 or to_seq < 1:
+                raise ForensicRangeUnavailable(
+                    "起止编号必须是正整数。",
+                    requested_from=from_seq,
+                    requested_to=to_seq,
+                    available_range=available,
+                    kind="invalid_seq",
+                )
+            if from_seq > to_seq:
+                raise ForensicRangeUnavailable(
+                    f"起始编号 {from_seq} 大于结束编号 {to_seq}，请按从小到大填写。",
+                    requested_from=from_seq,
+                    requested_to=to_seq,
+                    available_range=available,
+                    kind="invalid_order",
+                )
+            if first is None:
+                raise ForensicRangeUnavailable(
+                    "当前还没有任何发放记录，暂无可下载的取证区间；请先产生发放记录。",
+                    requested_from=from_seq,
+                    requested_to=to_seq,
+                    available_range=available,
+                )
+            if from_seq < first or to_seq > last:
+                missing = []
+                if from_seq < first:
+                    missing.append(f"{from_seq}–{min(to_seq, first - 1)}"
+                                    if to_seq >= first else f"{from_seq}–{to_seq}")
+                if to_seq > last:
+                    lo = max(from_seq, last + 1)
+                    missing.append(f"{lo}–{to_seq}")
+                missing_text = "、".join(missing)
+                raise ForensicRangeUnavailable(
+                    f"所选区间 {from_seq}–{to_seq} 缺记录（缺少编号 {missing_text}），"
+                    f"已拒绝下载。当前服务端按原容量滚动留存的连续发放编号范围为 "
+                    f"{first}–{last}（共 {available['retained']} 笔，容量 "
+                    f"{self._issued_log_limit}），请改用该范围内的起止编号。",
+                    requested_from=from_seq,
+                    requested_to=to_seq,
+                    available_range=available,
+                )
+
+            log_by_seq = {int(entry["seq"]): entry for entry in self._issued_log}
+            accepted_at = self._time()
+            issuances: list[dict] = []
+            for seq in range(from_seq, to_seq + 1):
+                stamp = log_by_seq[seq]
+                link = self._archive.links.get(seq)
+                if link is None:  # pragma: no cover - invariant guard
+                    raise RuntimeError(f"missing forensic link for issuance {seq}")
+                effective = self._archive.rounds.get(
+                    link.effective_round_seq
+                    if link.effective_round_seq is not None
+                    else -1
+                )
+                calibration = self._archive.rounds.get(
+                    link.calibration_round_seq
+                    if link.calibration_round_seq is not None
+                    else -1
+                )
+                if effective is None or calibration is None:  # pragma: no cover
+                    raise RuntimeError(
+                        f"missing retained round detail for issuance {seq}"
+                    )
+                issuances.append(
+                    {
+                        "seq": seq,
+                        "accepted_at": stamp.get("accepted_at"),
+                        "issued_timestamp": stamp["timestamp"],
+                        "stamp": dict(stamp),
+                        "effective_round": round_to_dict(effective),
+                        "last_calibration_round": round_to_dict(calibration),
+                    }
+                )
+
+            return {
+                "format": "time-gateway-forensic-package",
+                "format_version": 1,
+                "server_accepted_at": accepted_at,
+                "range": {
+                    "from_seq": from_seq,
+                    "to_seq": to_seq,
+                    "inclusive": True,
+                    "count": len(issuances),
+                },
+                "available_range_at_acceptance": available,
+                "issuances": issuances,
+            }

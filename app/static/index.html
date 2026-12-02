@@ -88,19 +88,31 @@
   <section class="card">
     <h2>最近的探测轮</h2>
     <div class="scroll"><table>
-      <thead><tr><th>轮次</th><th>主源</th><th>备源</th><th>采用</th><th>校偏 (ms)</th></tr></thead>
+      <thead><tr><th>轮次编号</th><th>主源</th><th>备源</th><th>采用</th><th>校偏 (ms)</th></tr></thead>
       <tbody id="rounds-body"><tr><td colspan="5">加载中…</td></tr></tbody>
     </table></div>
-    <div class="legend">主源「按时」= 本轮限时内应答；备源只在主源超时的同一轮被采用。迟到的答复直接作废。</div>
+    <div class="legend">编号为服务端连续轮次号（最新在最上）。主源「按时」= 本轮限时内应答；备源只在主源超时的同一轮被采用。迟到的答复直接作废。</div>
   </section>
 
   <section class="card">
-    <h2>连续发放的时刻</h2>
+    <h2>连续发放的时刻 <span class="pill" id="issued-range-pill">编号 —</span></h2>
     <div class="scroll"><table>
-      <thead><tr><th>#</th><th>时间戳</th><th>来源</th><th>状态</th><th>残差 (ms)</th></tr></thead>
-      <tbody id="issued-body"><tr><td colspan="5">点击「连续发放 5 个」查看。</td></tr></tbody>
+      <thead><tr><th>连续编号</th><th>时间戳</th><th>来源</th><th>状态</th><th>残差 (ms)</th></tr></thead>
+      <tbody id="issued-body"><tr><td colspan="5">点击「连续发放 5 个」或上方「取一个时间戳」查看。</td></tr></tbody>
     </table></div>
-    <div class="legend">时间戳为 Unix 秒（含小数），按发放顺序排列。每次发放都校验不得小于上一次。</div>
+    <div class="legend">「连续编号」是服务端按受理顺序分配的 gapless 序号，滚动表只保留最近 <span id="issued-capacity">500</span> 笔；时间戳为 Unix 秒（含小数），每次发放都校验不得小于上一次。</div>
+  </section>
+
+  <section class="card" id="forensic-card">
+    <h2>告警取证包（JSON）</h2>
+    <div class="legend" id="forensic-range-hint">正在读取当前可取编号范围…</div>
+    <div class="actions">
+      <label><span>起始编号</span><input type="number" id="forensic-from" min="1" step="1" inputmode="numeric" placeholder="如 1"></label>
+      <label><span>结束编号</span><input type="number" id="forensic-to" min="1" step="1" inputmode="numeric" placeholder="如 10"></label>
+      <button class="primary" id="forensic-download">下载含两端的取证包</button>
+    </div>
+    <div class="flash" id="forensic-flash"></div>
+    <div class="legend">填写起止连续编号（区间含两端），下载的 JSON 中每笔发放都附有<strong>当时生效的一轮探测</strong>与<strong>最后一次成功校准</strong>，两项均含主/备源完整探测明细。双源超时后，超时轮与上一次校准即使已滚出探测轮列表，仍会随留存发放记录保留。所选区间缺任意一笔都会拒绝下载，并提示当前可取范围；生成与下载期间网关照常授时、两张记录表按原容量滚动。</div>
   </section>
 </main>
 
@@ -164,11 +176,12 @@ function renderSource(name, src) {
 function renderRounds(rounds) {
   const body = $("rounds-body");
   if (!rounds.length) { body.innerHTML = '<tr><td colspan="5">还没有探测轮</td></tr>'; return; }
-  body.innerHTML = rounds.slice().reverse().map((r, i) => {
+  body.innerHTML = rounds.slice().reverse().map((r) => {
     const onTime = (p) => p.ok ? "按时" : "超时";
     const chosen = r.chosen ? r.chosen : "无（未同步）";
     const cal = r.calibration == null ? "—" : (r.calibration * 1000).toFixed(1);
-    return `<tr><td>${i + 1}</td><td>${onTime(r.primary)}</td><td>${onTime(r.secondary)}</td><td>${chosen}</td><td>${cal}</td></tr>`;
+    const seq = r.seq != null ? r.seq : "—";
+    return `<tr><td>${seq}</td><td>${onTime(r.primary)}</td><td>${onTime(r.secondary)}</td><td>${chosen}</td><td>${cal}</td></tr>`;
   }).join("");
 }
 
@@ -179,7 +192,8 @@ function renderIssued(stamps) {
   if (!stamps.length) return;
   body.innerHTML = stamps.map((s, i) => {
     const status = s.synchronized ? (s.slew ? "追赶" : "同步") : "未同步";
-    return `<tr><td>${i + 1}</td><td class="t">${s.timestamp.toFixed(4)}</td><td>${s.source}</td><td>${status}</td><td>${ms(s.residual)}</td></tr>`;
+    const seq = s.seq != null ? s.seq : (i + 1);
+    return `<tr><td>${seq}</td><td class="t">${s.timestamp.toFixed(4)}</td><td>${s.source}</td><td>${status}</td><td>${ms(s.residual)}</td></tr>`;
   }).join("");
 }
 
@@ -237,6 +251,7 @@ async function refresh() {
     renderSource("primary", data.sources.primary);
     renderSource("secondary", data.sources.secondary);
     renderRounds(data.rounds);
+    renderForensicRange(data.issued_range);
     // Keep the burst table while it is being filled; otherwise mirror
     // the gateway's own issuance log (oldest first, newest at the bottom).
     if (!burstActive) {
@@ -248,6 +263,107 @@ async function refresh() {
   }
 }
 
+// ----- forensic package download ---------------------------------------
+let forensicBusy = false;
+
+function renderForensicRange(range) {
+  const hint = $("forensic-range-hint");
+  const pill = $("issued-range-pill");
+  if (!range || range.first_seq == null) {
+    hint.textContent = "当前暂无发放记录；产生发放后即可按连续编号下载取证包。";
+    if (pill) pill.textContent = "编号 —";
+    return;
+  }
+  hint.textContent = `当前服务端留存的发放连续编号范围：${range.first_seq}–${range.last_seq}`
+    + `（共 ${range.retained} 笔，滚动容量 ${range.capacity}）。填写该范围内的起止编号（含两端）即可下载。`;
+  if (pill) pill.textContent = `${range.first_seq}–${range.last_seq}`;
+  const capEl = $("issued-capacity");
+  if (capEl) capEl.textContent = String(range.capacity);
+  const fromEl = $("forensic-from");
+  const toEl = $("forensic-to");
+  if (document.activeElement !== fromEl) fromEl.placeholder = String(range.first_seq);
+  if (document.activeElement !== toEl) toEl.placeholder = String(range.last_seq);
+}
+
+function setForensicFlash(text, kind) {
+  const el = $("forensic-flash");
+  el.textContent = text || "";
+  el.style.color = kind === "ok" ? "var(--ok)" : kind === "bad" ? "var(--bad)" : "";
+}
+
+async function downloadForensics() {
+  if (forensicBusy) return;
+  const fRaw = $("forensic-from").value.trim();
+  const tRaw = $("forensic-to").value.trim();
+  if (!fRaw || !tRaw) {
+    setForensicFlash("请填写起始编号和结束编号。", "bad");
+    return;
+  }
+  const from = Number(fRaw);
+  const to = Number(tRaw);
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < 1) {
+    setForensicFlash("起止编号必须是正整数。", "bad");
+    return;
+  }
+  if (from > to) {
+    setForensicFlash(`起始编号 ${from} 大于结束编号 ${to}，请按从小到大填写。`, "bad");
+    return;
+  }
+  forensicBusy = true;
+  const btn = $("forensic-download");
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "生成中…";
+  setForensicFlash("正在由服务端按受理时刻快照生成取证包（网关授时不受影响）…");
+  try {
+    const res = await fetch(
+      `/api/forensics?from_seq=${encodeURIComponent(from)}&to_seq=${encodeURIComponent(to)}`
+    );
+    if (!res.ok) {
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* non-JSON error */ }
+      const ar = data && data.available_range;
+      let msg = (data && (data.message || data.detail)) || `下载被拒绝（HTTP ${res.status}）`;
+      if (ar && ar.first_seq != null) {
+        msg += ` 当前可取范围为 ${ar.first_seq}–${ar.last_seq}（共 ${ar.retained} 笔）。`;
+      } else if (ar && ar.first_seq == null) {
+        msg += " 当前没有可下载的发放记录。";
+      }
+      setForensicFlash(msg, "bad");
+      $("flash").textContent = "取证包下载被拒绝，请按提示的可取范围修改编号。";
+      return;
+    }
+    const blob = await res.blob();
+    let filename = `time-gateway-forensics-${from}-${to}.json`;
+    const cd = res.headers.get("Content-Disposition");
+    if (cd) {
+      const m = /filename\*?=(?:UTF-8'')?["']?([^"';]+)/i.exec(cd);
+      if (m) filename = decodeURIComponent(m[1]);
+    }
+    let count = to - from + 1;
+    try {
+      const pkg = JSON.parse(await blob.text());
+      if (pkg && pkg.range && Number.isInteger(pkg.range.count)) count = pkg.range.count;
+    } catch (_) { /* keep derived count */ }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    setForensicFlash(`已下载 ${filename}：编号 ${from}–${to}，共 ${count} 笔，含两端及每笔的生效轮/末次校准明细。`, "ok");
+    $("flash").textContent = `取证包已下载：发放编号 ${from}–${to}（${count} 笔）。`;
+  } catch (e) {
+    setForensicFlash("下载失败：" + e, "bad");
+  } finally {
+    forensicBusy = false;
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+}
+
 document.querySelectorAll("[data-save]").forEach(btn => {
   btn.addEventListener("click", () => postSource(btn.dataset.save));
 });
@@ -256,6 +372,12 @@ $("probe-btn").addEventListener("click", async () => {
   await fetch("/api/probe", { method: "POST" });
   $("flash").textContent = "已强制探测一轮。";
   refresh();
+});
+$("forensic-download").addEventListener("click", downloadForensics);
+["forensic-from", "forensic-to"].forEach((id) => {
+  $(id).addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") downloadForensics();
+  });
 });
 
 refresh();

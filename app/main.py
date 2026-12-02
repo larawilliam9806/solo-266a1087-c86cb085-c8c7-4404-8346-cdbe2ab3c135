@@ -5,6 +5,8 @@ Endpoints
 GET  /                      demo page
 GET  /api/state             gateway + both sample sources + recent rounds/stamps
 GET  /api/time              issue one timestamp now (503 before first calibration)
+GET  /api/forensics         download a JSON evidence package for an inclusive
+                            continuous issuance-number range
 POST /api/probe             force one probe round now
 POST /api/source/{name}     set skew/delay/stopped for ``primary`` or ``secondary``
 """
@@ -15,11 +17,12 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .forensics import ForensicRangeUnavailable
 from .gateway import Endpoint, GatewayClock, NotCalibrated
 from .sources import SampleSource, build_default_sources
 
@@ -32,6 +35,10 @@ SECONDARY_PORT = int(os.environ.get("SECONDARY_PORT", "12346"))
 SECONDARY_SKEW = float(os.environ.get("SECONDARY_SKEW", "-2.0"))
 PROBE_TIMEOUT = float(os.environ.get("PROBE_TIMEOUT", "1.0"))
 PROBE_INTERVAL = float(os.environ.get("PROBE_INTERVAL", "1.0"))
+# Rolling-table capacities.  The shipped Compose file leaves these at the
+# original defaults (500/500); they are overridable mainly for fast self-tests.
+HISTORY_LIMIT = int(os.environ.get("HISTORY_LIMIT", "500"))
+ISSUED_LOG_LIMIT = int(os.environ.get("ISSUED_LOG_LIMIT", "500"))
 
 
 class SourceConfig(BaseModel):
@@ -45,6 +52,8 @@ def create_app(
     primary_source: SampleSource | None = None,
     secondary_source: SampleSource | None = None,
     start_probing: bool = True,
+    history_limit: int | None = None,
+    issued_log_limit: int | None = None,
 ) -> FastAPI:
     """Build the app, optionally with injected sources (used by tests)."""
 
@@ -85,6 +94,10 @@ def create_app(
         Endpoint("secondary", secondary_source.host, secondary_source.port),
         probe_timeout=PROBE_TIMEOUT,
         probe_interval=PROBE_INTERVAL,
+        history_limit=history_limit if history_limit is not None else HISTORY_LIMIT,
+        issued_log_limit=(
+            issued_log_limit if issued_log_limit is not None else ISSUED_LOG_LIMIT
+        ),
     )
     app.state.primary_source = primary_source
     app.state.secondary_source = secondary_source
@@ -124,12 +137,62 @@ def create_app(
             },
             "rounds": gateway.rounds(limit=60),
             "issued": gateway.issued(limit=60),
+            "issued_range": gateway.issued_range(),
+            "rounds_range": gateway.rounds_range(),
         }
+
+    @app.get("/api/forensics")
+    def api_forensics(
+        from_seq: int | None = Query(default=None),
+        to_seq: int | None = Query(default=None),
+        from_: int | None = Query(default=None, alias="from"),
+        to_: int | None = Query(default=None, alias="to"),
+        start: int | None = Query(default=None),
+        end: int | None = Query(default=None),
+    ) -> JSONResponse:
+        """Download a JSON forensic package for an inclusive seq range.
+
+        Canonical query keys are ``from_seq``/``to_seq``; ``from``/``to`` and
+        ``start``/``end`` are accepted as aliases.  A range missing even one
+        retained issuance is rejected (HTTP 409) with the current available
+        continuous-number horizon.
+        """
+
+        requested_from = (
+            from_seq if from_seq is not None else (from_ if from_ is not None else start)
+        )
+        requested_to = (
+            to_seq if to_seq is not None else (to_ if to_ is not None else end)
+        )
+        if requested_from is None or requested_to is None:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "missing_range",
+                    "message": "请同时提供起止编号，例如 /api/forensics?from_seq=1&to_seq=10。",
+                    "detail": "both from_seq and to_seq are required",
+                    "available_range": gateway.issued_range(),
+                },
+            )
+        try:
+            package = gateway.forensics_package(requested_from, requested_to)
+        except ForensicRangeUnavailable as exc:
+            status_code = 400 if exc.kind in {"invalid_seq", "invalid_order"} else 409
+            return JSONResponse(status_code=status_code, content=exc.error_body())
+        filename = (
+            f"time-gateway-forensics-{package['range']['from_seq']}"
+            f"-{package['range']['to_seq']}.json"
+        )
+        return JSONResponse(
+            content=package,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     @app.post("/api/probe")
     def api_probe() -> dict:
         record = gateway.run_round()
         return {
+            "seq": record.seq,
             "chosen": record.chosen,
             "reason": record.reason,
             "calibration": record.calibration,
