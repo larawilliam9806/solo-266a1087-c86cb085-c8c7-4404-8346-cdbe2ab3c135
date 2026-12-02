@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>授时网关演示</title>
+  <style>
+    :root { color-scheme: light dark; --fg:#1d2330; --muted:#667085; --bg:#f6f7fb; --card:#fff; --line:#dfe3ec; --ok:#067647; --warn:#b54708; --bad:#b42318; }
+    @media (prefers-color-scheme: dark) {
+      :root { --fg:#e6e9ef; --muted:#98a2b3; --bg:#11151c; --card:#1a2029; --line:#2a3342; --ok:#75e0a7; --warn:#fec84b; --bad:#fda29b; }
+    }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--fg); }
+    header { padding:24px; border-bottom:1px solid var(--line); }
+    header h1 { margin:0 0 6px; font-size:1.35rem; }
+    header p { margin:0; color:var(--muted); font-size:.92rem; }
+    main { display:grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap:16px; padding:20px 24px 40px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px; box-shadow:0 1px 2px rgba(16,24,40,.05); }
+    .card h2 { margin:0 0 12px; font-size:1.02rem; }
+    .pill { display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:999px; font-size:.78rem; font-weight:600; border:1px solid var(--line); }
+    .pill.ok { color:var(--ok); border-color:currentColor; }
+    .pill.warn { color:var(--warn); border-color:currentColor; }
+    .pill.bad { color:var(--bad); border-color:currentColor; }
+    .kv { display:grid; grid-template-columns: auto 1fr; gap:6px 14px; font-size:.9rem; }
+    .kv dt { color:var(--muted); }
+    .kv dd { margin:0; font-variant-numeric: tabular-nums; text-align:right; }
+    .big { font-size:1.9rem; font-weight:650; font-variant-numeric: tabular-nums; letter-spacing:.01em; }
+    .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
+    button, a.btn { font:inherit; font-size:.86rem; padding:7px 13px; border-radius:9px; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; text-decoration:none; }
+    button:hover, a.btn:hover { border-color:var(--muted); }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    button.primary { background:#444ce7; border-color:#444ce7; color:#fff; }
+    .source { border-top:1px dashed var(--line); padding-top:14px; margin-top:14px; }
+    .source:first-of-type { border-top:0; padding-top:0; margin-top:0; }
+    .source h3 { margin:0 0 8px; font-size:.96rem; display:flex; justify-content:space-between; align-items:center; }
+    label { display:flex; align-items:center; gap:8px; margin:7px 0; font-size:.88rem; }
+    label span { color:var(--muted); min-width:88px; }
+    input[type=number] { width:110px; padding:5px 8px; border-radius:7px; border:1px solid var(--line); background:transparent; color:var(--fg); font-variant-numeric: tabular-nums; }
+    input[type=checkbox] { width:16px; height:16px; }
+    table { width:100%; border-collapse:collapse; font-size:.82rem; font-variant-numeric: tabular-nums; }
+    th { text-align:left; color:var(--muted); font-weight:600; padding:5px 6px; border-bottom:1px solid var(--line); }
+    td { padding:5px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
+    td.t { font-family: ui-monospace, SFMono-Regular, monospace; }
+    .scroll { max-height:300px; overflow:auto; }
+    .legend { color:var(--muted); font-size:.8rem; margin-top:8px; line-height:1.45; }
+    .flash { font-size:.82rem; color:var(--warn); min-height:1.2em; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>授时网关 · 样例源演示</h1>
+  <p>网关通过 UDP 定时探测两台本地 NTP 样例源；主源超时才用同轮按时应答的备源。发放的时间戳按顺序不会倒退。</p>
+</header>
+<main>
+  <section class="card" id="gateway-card">
+    <h2>网关时间 <span class="pill" id="sync-pill">加载中…</span></h2>
+    <div class="big" id="current-time">—</div>
+    <dl class="kv" id="gateway-kv"></dl>
+    <div class="actions">
+      <a class="btn primary" href="/api/time" target="_blank">取一个时间戳</a>
+      <button id="issue-btn">连续发放 5 个</button>
+      <button id="probe-btn">立即探测一轮</button>
+    </div>
+    <div class="flash" id="flash"></div>
+    <div class="legend">连续发放时会记录每次时间戳；即使切换到慢 2 秒的备源，序号靠后的时间戳也不会更早，而是经过约 4 秒的平滑追赶后与备源一致。</div>
+  </section>
+
+  <section class="card">
+    <h2>样例源</h2>
+    <div class="source" id="source-primary">
+      <h3>主源 <span class="pill" id="primary-pill"></span></h3>
+      <label><span>时差 (秒)</span><input type="number" step="0.1" id="primary-skew"></label>
+      <label><span>延迟 (秒)</span><input type="number" step="0.1" min="0" id="primary-delay"></label>
+      <label><span>停答</span><input type="checkbox" id="primary-stopped"></label>
+      <dl class="kv" id="primary-kv"></dl>
+      <div class="actions"><button data-save="primary">应用主源设置</button></div>
+    </div>
+    <div class="source" id="source-secondary">
+      <h3>备源 <span class="pill" id="secondary-pill"></span></h3>
+      <label><span>时差 (秒)</span><input type="number" step="0.1" id="secondary-skew"></label>
+      <label><span>延迟 (秒)</span><input type="number" step="0.1" min="0" id="secondary-delay"></label>
+      <label><span>停答</span><input type="checkbox" id="secondary-stopped"></label>
+      <dl class="kv" id="secondary-kv"></dl>
+      <div class="actions"><button data-save="secondary">应用备源设置</button></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>最近的探测轮</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>轮次</th><th>主源</th><th>备源</th><th>采用</th><th>校偏 (ms)</th></tr></thead>
+      <tbody id="rounds-body"><tr><td colspan="5">加载中…</td></tr></tbody>
+    </table></div>
+    <div class="legend">主源「按时」= 本轮限时内应答；备源只在主源超时的同一轮被采用。迟到的答复直接作废。</div>
+  </section>
+
+  <section class="card">
+    <h2>连续发放的时刻</h2>
+    <div class="scroll"><table>
+      <thead><tr><th>#</th><th>时间戳</th><th>来源</th><th>状态</th><th>残差 (ms)</th></tr></thead>
+      <tbody id="issued-body"><tr><td colspan="5">点击「连续发放 5 个」查看。</td></tr></tbody>
+    </table></div>
+    <div class="legend">时间戳为 Unix 秒（含小数），按发放顺序排列。每次发放都校验不得小于上一次。</div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (v, digits=3) => v == null ? "—" : Number(v).toFixed(digits);
+const ms = (v) => v == null ? "—" : (Number(v) * 1000).toFixed(1);
+
+function pill(el, text, cls) {
+  el.textContent = text;
+  el.className = "pill " + cls;
+}
+
+function renderGateway(gw) {
+  const pillEl = $("sync-pill");
+  if (!gw.calibrated) {
+    pill(pillEl, "首次校准前 · 暂不可用", "bad");
+    $("current-time").textContent = "暂不可用";
+  } else if (!gw.synchronized) {
+    pill(pillEl, "未同步 · 按上次校准走时", "warn");
+  } else {
+    pill(pillEl, "已同步 · " + gw.active_source, "ok");
+  }
+  if (gw.calibrated && gw.current_time != null) {
+    $("current-time").textContent = Number(gw.current_time).toFixed(3) + " s";
+  }
+  const rows = [
+    ["来源", gw.active_source],
+    ["校准次数", gw.calibrations],
+    ["平滑追赶中", gw.slewing ? "是" : "否"],
+    ["残差", gw.calibrated ? ms(gw.residual) + " ms" : "—"],
+    ["距追上约", gw.slewing ? fmt(gw.catch_up_remaining, 2) + " s" : "—"],
+    ["探测超时", fmt(gw.probe_timeout, 2) + " s"],
+    ["最近异常", gw.last_error || "—"],
+  ];
+  $("gateway-kv").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
+}
+
+function renderSource(name, src) {
+  const prefix = name;
+  const skewEl = $(prefix + "-skew");
+  const delayEl = $(prefix + "-delay");
+  const stopEl = $(prefix + "-stopped");
+  if (document.activeElement !== skewEl) skewEl.value = src.skew_seconds.toFixed(1);
+  if (document.activeElement !== delayEl) delayEl.value = src.delay_seconds.toFixed(1);
+  if (document.activeElement !== stopEl) stopEl.checked = src.stopped;
+  const p = $(prefix + "-pill");
+  if (src.stopped) pill(p, "停答", "bad");
+  else if (src.delay_seconds > 0) pill(p, "延迟 " + src.delay_seconds.toFixed(1) + "s", "warn");
+  else pill(p, "正常", "ok");
+  const rows = [
+    ["时差", src.skew_seconds.toFixed(2) + " s"],
+    ["收到探测", src.probes_seen],
+    ["按时应答", src.replies],
+    ["延迟应答", src.delayed_replies],
+    ["停答丢弃", src.suppressed_delayed],
+  ];
+  $(prefix + "-kv").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("");
+}
+
+function renderRounds(rounds) {
+  const body = $("rounds-body");
+  if (!rounds.length) { body.innerHTML = '<tr><td colspan="5">还没有探测轮</td></tr>'; return; }
+  body.innerHTML = rounds.slice().reverse().map((r, i) => {
+    const onTime = (p) => p.ok ? "按时" : "超时";
+    const chosen = r.chosen ? r.chosen : "无（未同步）";
+    const cal = r.calibration == null ? "—" : (r.calibration * 1000).toFixed(1);
+    return `<tr><td>${i + 1}</td><td>${onTime(r.primary)}</td><td>${onTime(r.secondary)}</td><td>${chosen}</td><td>${cal}</td></tr>`;
+  }).join("");
+}
+
+let issuedList = [];
+let burstActive = false;
+function renderIssued(stamps) {
+  const body = $("issued-body");
+  if (!stamps.length) return;
+  body.innerHTML = stamps.map((s, i) => {
+    const status = s.synchronized ? (s.slew ? "追赶" : "同步") : "未同步";
+    return `<tr><td>${i + 1}</td><td class="t">${s.timestamp.toFixed(4)}</td><td>${s.source}</td><td>${status}</td><td>${ms(s.residual)}</td></tr>`;
+  }).join("");
+}
+
+let worstBackwards = 0;
+async function issueFive() {
+  burstActive = true;
+  const body = $("issued-body");
+  issuedList = [];
+  body.innerHTML = "";
+  let prev = null;
+  try {
+    for (let i = 0; i < 5; i++) {
+      const res = await fetch("/api/time");
+      if (!res.ok) {
+        $("flash").textContent = "网关尚未校准，时间暂不可用。";
+        return;
+      }
+      const stamp = await res.json();
+      if (prev != null && stamp.timestamp < prev) {
+        worstBackwards++;
+        $("flash").textContent = "检测到倒退！" + (prev - stamp.timestamp).toFixed(4) + "s";
+      }
+      prev = stamp.timestamp;
+      issuedList.push(stamp);
+      renderIssued(issuedList);
+      await new Promise(r => setTimeout(r, 120));
+    }
+    if (!worstBackwards) $("flash").textContent = "连续发放完成，未检测到倒退。";
+  } finally {
+    burstActive = false;
+    await refresh();
+  }
+}
+
+async function postSource(name) {
+  const payload = {
+    skew_seconds: parseFloat($(name + "-skew").value || "0"),
+    delay_seconds: parseFloat($(name + "-delay").value || "0"),
+    stopped: $(name + "-stopped").checked,
+  };
+  await fetch("/api/source/" + name, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  });
+  $("flash").textContent = name + " 设置已应用。";
+  refresh();
+}
+
+async function refresh() {
+  try {
+    const res = await fetch("/api/state");
+    const data = await res.json();
+    renderGateway(data.gateway);
+    renderSource("primary", data.sources.primary);
+    renderSource("secondary", data.sources.secondary);
+    renderRounds(data.rounds);
+    // Keep the burst table while it is being filled; otherwise mirror
+    // the gateway's own issuance log (oldest first, newest at the bottom).
+    if (!burstActive) {
+      issuedList = data.issued.slice().reverse();
+      renderIssued(issuedList);
+    }
+  } catch (e) {
+    $("flash").textContent = "状态获取失败：" + e;
+  }
+}
+
+document.querySelectorAll("[data-save]").forEach(btn => {
+  btn.addEventListener("click", () => postSource(btn.dataset.save));
+});
+$("issue-btn").addEventListener("click", issueFive);
+$("probe-btn").addEventListener("click", async () => {
+  await fetch("/api/probe", { method: "POST" });
+  $("flash").textContent = "已强制探测一轮。";
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
